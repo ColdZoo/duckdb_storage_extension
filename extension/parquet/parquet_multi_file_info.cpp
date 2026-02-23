@@ -8,6 +8,9 @@
 
 namespace duckdb {
 
+// [Bind 阶段产物] ParquetReadBindData：在 bind 回调中创建，贯穿整个查询生命周期。
+// 存储从第一个 Parquet 文件元数据中提取的信息：预估行数、行组数、用户选项等。
+// 这些信息会被后续的 init_global、init_local、scan 阶段读取使用。
 struct ParquetReadBindData : public TableFunctionData {
 	// These come from the initial_reader, but need to be stored in case the initial_reader is removed by a filter
 	idx_t initial_file_cardinality;
@@ -32,6 +35,8 @@ struct ParquetReadBindData : public TableFunctionData {
 	}
 };
 
+// [InitGlobal 阶段产物] ParquetReadGlobalState：全局共享状态，所有并行线程通过它协调扫描进度。
+// row_group_index 跟踪当前文件中下一个待扫描的行组编号，由多线程竞争递增。
 struct ParquetReadGlobalState : public GlobalTableFunctionState {
 	explicit ParquetReadGlobalState(optional_ptr<const PhysicalOperator> op_p)
 	    : row_group_index(0), batch_index(0), op(op_p) {
@@ -44,6 +49,8 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
 	optional_ptr<const PhysicalOperator> op;
 };
 
+// [InitLocal 阶段产物] ParquetReadLocalState：每个线程独有的扫描状态。
+// 包含 ParquetReaderScanState，持有当前行组的列读取器、过滤器状态、解码缓冲区等。
 struct ParquetReadLocalState : public LocalTableFunctionState {
 	ParquetReaderScanState scan_state;
 };
@@ -135,6 +142,10 @@ unique_ptr<MultiFileReaderInterface> ParquetMultiFileInfo::CreateInterface(Clien
 	return make_uniq<ParquetMultiFileInfo>();
 }
 
+// [Bind 回调 - Parquet 特有逻辑] 由 MultiFileBind 框架调用。
+// 职责：打开第一个 Parquet 文件，读取其 Schema（列名+类型），填充 return_types 和 names。
+// 如果用户显式指定了 schema 参数，则走 BindSchema 路径；否则从文件元数据自动推导。
+// 这是整个扫描的起点——决定了查询返回哪些列、什么类型。
 void ParquetMultiFileInfo::BindReader(ClientContext &context, vector<LogicalType> &return_types, vector<string> &names,
                                       MultiFileBindData &bind_data) {
 	auto &parquet_bind = bind_data.bind_data->Cast<ParquetReadBindData>();
@@ -312,6 +323,14 @@ static vector<PartitionStatistics> ParquetGetPartitionStats(ClientContext &conte
 	return result;
 }
 
+// [TableFunction 构造] 创建 parquet_scan 的 TableFunction 定义。
+// MultiFileFunction<ParquetMultiFileInfo> 是一个模板类，其构造函数中自动将四个核心回调绑定到：
+//   bind       = MultiFileFunction::MultiFileBind       （通用 bind 框架）
+//   init_global= MultiFileFunction::MultiFileInitGlobal  （通用 init_global 框架）
+//   init_local = MultiFileFunction::MultiFileInitLocal   （通用 init_local 框架）
+//   function   = MultiFileFunction::MultiFileScan        （通用 scan 框架）
+// 模板参数 ParquetMultiFileInfo 提供 Parquet 格式特有的实现（读 schema、创建 reader、扫描行组等）。
+// 此外还注册了 named_parameters（如 binary_as_string、schema 等）供用户在 SQL 中传参。
 TableFunctionSet ParquetScanFunction::GetFunctionSet() {
 	MultiFileFunction<ParquetMultiFileInfo> table_function("parquet_scan");
 	table_function.named_parameters["binary_as_string"] = LogicalType::BOOLEAN;
@@ -435,6 +454,9 @@ bool ParquetMultiFileInfo::ParseOption(ClientContext &context, const string &ori
 	return false;
 }
 
+// [Bind 回调 - 创建 BindData] 在 BindReader 之前由框架调用。
+// 职责：创建 ParquetReadBindData 并初始化 Parquet 特有选项（如 explicit_cardinality）。
+// 返回的 BindData 会存入 MultiFileBindData::bind_data，供后续所有阶段使用。
 unique_ptr<TableFunctionData> ParquetMultiFileInfo::InitializeBindData(MultiFileBindData &multi_file_data,
                                                                        unique_ptr<BaseFileReaderOptions> options_p) {
 	auto result = make_uniq<ParquetReadBindData>();
@@ -542,11 +564,17 @@ shared_ptr<BaseUnionData> ParquetReader::GetUnionData(idx_t file_idx) {
 	return std::move(result);
 }
 
+// [InitGlobal 回调 - Parquet 特有逻辑] 由 MultiFileInitGlobal 框架调用。
+// 职责：创建 ParquetReadGlobalState，用于跟踪当前文件中行组的扫描进度。
+// 多个并行线程通过 row_group_index 竞争获取下一个待扫描的行组。
 unique_ptr<GlobalTableFunctionState> ParquetMultiFileInfo::InitializeGlobalState(ClientContext &, MultiFileBindData &,
                                                                                  MultiFileGlobalState &global_state) {
 	return make_uniq<ParquetReadGlobalState>(global_state.op);
 }
 
+// [InitLocal 回调 - Parquet 特有逻辑] 由 MultiFileInitLocal 框架调用，每个线程各调用一次。
+// 职责：创建 ParquetReadLocalState，内含 ParquetReaderScanState（列解码器、缓冲区等）。
+// 每个线程独立持有一份 LocalState，互不干扰。
 unique_ptr<LocalTableFunctionState> ParquetMultiFileInfo::InitializeLocalState(ExecutionContext &,
                                                                                GlobalTableFunctionState &) {
 	return make_uniq<ParquetReadLocalState>();
@@ -572,6 +600,10 @@ void ParquetReader::FinishFile(ClientContext &context, GlobalTableFunctionState 
 	gstate.row_group_index = 0;
 }
 
+// [Scan 回调 - Parquet 适配器] 由 MultiFileScan 框架通过 BaseFileReader::Scan 间接调用。
+// 职责：将框架层的 GlobalTableFunctionState/LocalTableFunctionState 转换为 Parquet 内部类型，
+// 然后委托给 ParquetReader::Scan(context, scan_state, chunk) 执行实际的行组数据读取。
+// 这是从"通用多文件框架"到"Parquet 格式特有逻辑"的桥梁。
 AsyncResult ParquetReader::Scan(ClientContext &context, GlobalTableFunctionState &gstate_p,
                                 LocalTableFunctionState &local_state_p, DataChunk &chunk) {
 #ifdef DUCKDB_DEBUG_ASYNC_SINK_SOURCE

@@ -853,6 +853,13 @@ static vector<unique_ptr<Expression>> ParquetWriteSelect(CopyToSelectInput &inpu
 	return {};
 }
 
+// [架构入口] Parquet 扩展加载时注册所有 TableFunction。
+// ParquetScanFunction::GetFunctionSet() 构造的 TableFunction 内部绑定了四个核心回调：
+//   bind       → MultiFileFunction::MultiFileBind      → ParquetMultiFileInfo::BindReader
+//   init_global→ MultiFileFunction::MultiFileInitGlobal → ParquetMultiFileInfo::InitializeGlobalState
+//   init_local → MultiFileFunction::MultiFileInitLocal  → ParquetMultiFileInfo::InitializeLocalState
+//   function   → MultiFileFunction::MultiFileScan       → ParquetReader::Scan
+// 执行时 DuckDB 按 bind → init_global → init_local → scan 的顺序依次调用。
 static void LoadInternal(ExtensionLoader &loader) {
 	auto &db_instance = loader.GetDatabaseInstance();
 	auto &fs = db_instance.GetFileSystem();

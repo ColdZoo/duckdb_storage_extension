@@ -17,31 +17,42 @@
 
 namespace duckdb {
 
+// [核心接口] MultiFileReaderInterface —— 自定义文件格式需实现此接口。
+// Parquet 的实现是 ParquetMultiFileInfo（见 parquet_multi_file_info.hpp）。
+// 如果你要实现自己的存储格式（如自定义二进制格式），需继承此接口并实现标记为 = 0 的纯虚方法。
 struct MultiFileReaderInterface {
 	virtual ~MultiFileReaderInterface();
 
 	virtual void InitializeInterface(ClientContext &context, MultiFileReader &reader, MultiFileList &file_list);
+	// [必须实现] 创建格式特有的选项对象（如 ParquetFileReaderOptions）
 	virtual unique_ptr<BaseFileReaderOptions> InitializeOptions(ClientContext &context,
 	                                                            optional_ptr<TableFunctionInfo> info) = 0;
+	// [必须实现] 解析 COPY FROM 的选项参数
 	virtual bool ParseCopyOption(ClientContext &context, const string &key, const vector<Value> &values,
 	                             BaseFileReaderOptions &options, vector<string> &expected_names,
 	                             vector<LogicalType> &expected_types) = 0;
+	// [必须实现] 解析 SQL 查询中的命名参数（如 read_parquet('f.parquet', binary_as_string=true)）
 	virtual bool ParseOption(ClientContext &context, const string &key, const Value &val,
 	                         MultiFileOptions &file_options, BaseFileReaderOptions &options) = 0;
 	virtual void FinalizeCopyBind(ClientContext &context, BaseFileReaderOptions &options,
 	                              const vector<string> &expected_names, const vector<LogicalType> &expected_types);
+	// [必须实现] 创建格式特有的 BindData（如 ParquetReadBindData），存储文件元信息
 	virtual unique_ptr<TableFunctionData> InitializeBindData(MultiFileBindData &multi_file_data,
 	                                                         unique_ptr<BaseFileReaderOptions> options) = 0;
+	// [必须实现] 从文件中读取 schema（列名+列类型），填充 return_types 和 names
 	virtual void BindReader(ClientContext &context, vector<LogicalType> &return_types, vector<string> &names,
 	                        MultiFileBindData &bind_data) = 0;
 	virtual void FinalizeBindData(MultiFileBindData &multi_file_data);
 	virtual void GetBindInfo(const TableFunctionData &bind_data, BindInfo &info);
 	virtual optional_idx MaxThreads(const MultiFileBindData &bind_data_p, const MultiFileGlobalState &global_state,
 	                                FileExpandResult expand_result);
+	// [必须实现] 创建格式特有的全局扫描状态（如 ParquetReadGlobalState）
 	virtual unique_ptr<GlobalTableFunctionState>
 	InitializeGlobalState(ClientContext &context, MultiFileBindData &bind_data, MultiFileGlobalState &global_state) = 0;
+	// [必须实现] 创建格式特有的线程本地扫描状态（如 ParquetReadLocalState）
 	virtual unique_ptr<LocalTableFunctionState> InitializeLocalState(ExecutionContext &,
 	                                                                 GlobalTableFunctionState &) = 0;
+	// [必须实现] 创建文件读取器（如 ParquetReader），用于实际数据读取
 	virtual shared_ptr<BaseFileReader> CreateReader(ClientContext &context, GlobalTableFunctionState &gstate,
 	                                                BaseUnionData &union_data,
 	                                                const MultiFileBindData &bind_data_p) = 0;
@@ -53,12 +64,20 @@ struct MultiFileReaderInterface {
 	                                                const MultiFileOptions &file_options);
 	virtual void FinishReading(ClientContext &context, GlobalTableFunctionState &global_state,
 	                           LocalTableFunctionState &local_state);
+	// [必须实现] 返回预估行数，用于查询优化器的代价估算
 	virtual unique_ptr<NodeStatistics> GetCardinality(const MultiFileBindData &bind_data, idx_t file_count) = 0;
 	virtual void GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data, virtual_column_map_t &result);
 	virtual unique_ptr<MultiFileReaderInterface> Copy();
 	virtual FileGlobInput GetGlobInput();
 };
 
+// [通用多文件扫描框架] MultiFileFunction 是一个模板类，封装了 bind/init/scan 的通用逻辑。
+// 模板参数 OP（如 ParquetMultiFileInfo）需实现 MultiFileReaderInterface 接口，提供格式特有逻辑。
+// 构造函数将四个 TableFunction 核心回调绑定到静态方法：
+//   bind        → MultiFileBind       : 解析文件列表、读取 schema、创建 BindData
+//   init_global → MultiFileInitGlobal : 创建全局状态、初始化文件读取器、设置并行度
+//   init_local  → MultiFileInitLocal  : 创建线程本地状态、获取第一个待扫描批次
+//   function    → MultiFileScan       : 逐批扫描数据，填充 DataChunk，驱动多文件轮转
 template <class OP>
 class MultiFileFunction : public TableFunction {
 public:
@@ -159,6 +178,16 @@ public:
 		return std::move(result);
 	}
 
+	// [Bind 回调 - 通用框架] 查询编译阶段由 Planner 调用，整个查询只调用一次。
+	// 执行流程：
+	//   1. OP::CreateInterface()    → 创建格式特有的 MultiFileReaderInterface（如 ParquetMultiFileInfo）
+	//   2. CreateFileList()          → 展开 glob 模式，得到待扫描文件列表
+	//   3. InitializeOptions()       → 创建格式特有的选项对象
+	//   4. ParseOption()             → 解析 SQL 中的命名参数（如 binary_as_string=true）
+	//   5. MultiFileBindInternal()   → 打开首个文件、读取 schema、确定输出列类型
+	//        └→ interface.InitializeBindData()  → 创建格式特有的 BindData
+	//        └→ interface.BindReader()          → 从文件元数据推导列名和列类型
+	// 返回 MultiFileBindData，包含文件列表、schema、选项等，供后续阶段使用。
 	static unique_ptr<FunctionData> MultiFileBind(ClientContext &context, TableFunctionBindInput &input,
 	                                              vector<LogicalType> &return_types, vector<string> &names) {
 		auto interface = OP::CreateInterface(context);
@@ -455,6 +484,12 @@ public:
 		}
 	}
 
+	// [InitLocal 回调 - 通用框架] 每个并行线程启动时各调用一次。
+	// 执行流程：
+	//   1. interface->InitializeLocalState() → 创建格式特有的线程本地状态（如 ParquetReadLocalState）
+	//   2. TryInitializeNextBatch()          → 从全局状态获取下一个可扫描的行组/文件
+	//      如果没有数据可扫描则返回 nullptr，线程不参与扫描。
+	// 返回 MultiFileLocalState，每个线程独立持有，包含当前 reader 引用和扫描位置。
 	static unique_ptr<LocalTableFunctionState>
 	MultiFileInitLocal(ExecutionContext &context, TableFunctionInitInput &input, GlobalTableFunctionState *gstate_p) {
 		auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
@@ -471,6 +506,15 @@ public:
 		return std::move(result);
 	}
 
+	// [InitGlobal 回调 - 通用框架] 查询执行前由执行引擎调用，整个查询只调用一次。
+	// 执行流程：
+	//   1. 尝试动态过滤下推（利用 TableFilterSet 裁剪文件列表）
+	//   2. 创建 MultiFileGlobalState（全局共享，跟踪文件扫描进度）
+	//   3. 初始化 MultiFileReader 全局状态（处理 hive 分区、列映射等）
+	//   4. 打开并初始化已知文件的 reader（调用 InitializeReader → 列映射、过滤器设置）
+	//   5. interface->InitializeGlobalState() → 创建格式特有的全局状态（如 ParquetReadGlobalState）
+	//   6. 确定最大并行线程数（根据文件数或行组数）
+	// 返回 MultiFileGlobalState，包含 readers 列表、列索引、过滤器等执行时共享信息。
 	static unique_ptr<GlobalTableFunctionState> MultiFileInitGlobal(ClientContext &context,
 	                                                                TableFunctionInitInput &input) {
 		auto &bind_data = input.bind_data->CastNoConst<MultiFileBindData>();
@@ -588,6 +632,13 @@ public:
 		return partition_data;
 	}
 
+	// [Scan 回调 - 通用框架] 执行引擎反复调用此函数，每次填充一个 DataChunk（向量化批次）。
+	// 执行流程（每次调用）：
+	//   1. reader->Scan() → 委托给格式特有的 reader（如 ParquetReader::Scan）读取一批数据到 scan_chunk
+	//   2. FinalizeChunk() → 应用列映射、类型转换、hive 分区值注入等，输出到 output DataChunk
+	//   3. 如果当前行组/文件扫描完毕 → TryInitializeNextBatch() 切换到下一个行组或文件
+	//   4. 所有文件扫描完毕 → 返回 FINISHED
+	// 这是数据流的核心驱动循环：文件1行组1 → 文件1行组2 → ... → 文件2行组1 → ... → 结束。
 	static void MultiFileScan(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 		if (!data_p.local_state) {
 			data_p.async_result = SourceResultType::FINISHED;

@@ -1300,6 +1300,18 @@ void ParquetReader::GetPartitionStats(const duckdb_parquet::FileMetaData &metada
 	}
 }
 
+// [Scan 核心实现] ParquetReader::Scan —— Parquet 格式的实际数据读取逻辑。
+// 这是整个扫描链的最底层，由上层适配器 ParquetReader::Scan(context, gstate, lstate, chunk) 调用。
+//
+// 每次调用读取一个 DataChunk（最多 STANDARD_VECTOR_SIZE=2048 行）的数据，流程：
+//   1. 检查当前行组是否读完 → 如果读完，切换到 state.group_idx_list 中的下一个行组
+//      ├→ 为新行组的每一列调用 PrepareRowGroupBuffer() 初始化列解码器
+//      └→ 根据扫描比例决定预取策略（整行组预取 vs 按列预取 vs 懒加载）
+//   2. 计算本次扫描行数 scan_count = min(2048, 行组剩余行数)
+//   3. 按列读取数据（向量化）：
+//      ├→ 有过滤器时：先读过滤列 → 应用过滤器 → 跳过不满足条件的行 → 再读其余列
+//      └→ 无过滤器时：顺序读取所有列，每列调用 child_reader.Read() 填充 result.data[i]
+//   4. 更新 offset_in_group，返回 HAVE_MORE_OUTPUT 或 FINISHED
 AsyncResult ParquetReader::Scan(ClientContext &context, ParquetReaderScanState &state, DataChunk &result) {
 	result.Reset();
 	if (state.finished) {
@@ -1393,6 +1405,7 @@ AsyncResult ParquetReader::Scan(ClientContext &context, ParquetReaderScanState &
 		return SourceResultType::HAVE_MORE_OUTPUT;
 	}
 
+	// 计算本次扫描的行数：取 STANDARD_VECTOR_SIZE(2048) 和行组剩余行数的较小值
 	auto scan_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, GetGroup(state).num_rows - state.offset_in_group);
 	result.SetCardinality(scan_count);
 
@@ -1404,14 +1417,17 @@ AsyncResult ParquetReader::Scan(ClientContext &context, ParquetReaderScanState &
 
 	auto &deletion_filter = state.root_reader->Reader().deletion_filter;
 
+	// define_buf/repeat_buf 是 Parquet Dremel 编码所需的定义级别和重复级别缓冲区
 	state.define_buf.zero();
 	state.repeat_buf.zero();
 
 	auto define_ptr = (uint8_t *)state.define_buf.ptr;
 	auto repeat_ptr = (uint8_t *)state.repeat_buf.ptr;
 
+	// root_reader 是一个 StructColumnReader，每个子列对应一个 child_reader
 	auto &root_reader = state.root_reader->Cast<StructColumnReader>();
 
+	// [带过滤器的扫描路径] 先读过滤列并裁剪行，再读其余列（减少 I/O）
 	if (filters || deletion_filter) {
 		idx_t filter_count = result.size();
 		D_ASSERT(filter_count == scan_count);
@@ -1474,6 +1490,7 @@ AsyncResult ParquetReader::Scan(ClientContext &context, ParquetReaderScanState &
 			result.Slice(state.sel, filter_count);
 		}
 	} else {
+		// [无过滤器的扫描路径] 按列顺序读取，每列调用 child_reader.Read() 解码数据到 result_vector
 		for (idx_t i = 0; i < column_ids.size(); i++) {
 			auto col_idx = MultiFileLocalIndex(i);
 			auto file_col_idx = column_ids[col_idx];
@@ -1483,6 +1500,7 @@ AsyncResult ParquetReader::Scan(ClientContext &context, ParquetReaderScanState &
 				child_reader.InitializeCryptoMetadata(metadata->crypto_metadata->encryption_algorithm,
 				                                      GetGroup(state).ordinal);
 			}
+			// 向量化读取：一次性解码 scan_count 行到 result_vector（DuckDB 的列式 Vector）
 			auto rows_read = child_reader.Read(scan_count, define_ptr, repeat_ptr, result_vector);
 			if (rows_read != scan_count) {
 				throw InvalidInputException("Mismatch in parquet read for column %llu, expected %llu rows, got %llu",
@@ -1491,6 +1509,7 @@ AsyncResult ParquetReader::Scan(ClientContext &context, ParquetReaderScanState &
 		}
 	}
 
+	// 更新已读行数和行组内偏移，下次调用从新位置继续
 	rows_read += scan_count;
 	state.offset_in_group += scan_count;
 	return SourceResultType::HAVE_MORE_OUTPUT;
