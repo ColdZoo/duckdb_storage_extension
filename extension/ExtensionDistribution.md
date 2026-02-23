@@ -3,6 +3,8 @@
 When performing `INSTALL name`, if the file is not present locally or bundled via static linking, it will be downloaded from the network.
 Extensions are served from URLs like: http://extensions.duckdb.org/v0.8.1/windows_arm64/name.duckdb_extension.gz
 
+**Storage extensions** (e.g. a custom `ATTACH ... TYPE my_storage`) are not a separate artifact: they are implemented inside an extension (CPP or C API). The same `.duckdb_extension` that provides table functions can register a `StorageExtension` in its load callback. So distribution is identical: build a loadable extension, ship the `.duckdb_extension` (or publish to a registry); users `LOAD` the extension and then use `ATTACH ... (TYPE your_storage_type)`. See e.g. `extension/minimal_csv/README.md` for a full example (TableFunction + StorageExtension and how to distribute without recompiling DuckDB).
+
 Unpacking this:
 ```
 http://extensions.duckdb.org/              The extension registry URL (can have subfolders)
